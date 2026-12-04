@@ -1,3 +1,4 @@
+import { getSessionToken } from '../auth/session-token';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
@@ -27,7 +28,7 @@ export class SettingsService {
   }
 
   private authHeaders(): HttpHeaders {
-    const token = localStorage.getItem('powerguard-token') || '';
+    const token = getSessionToken();
     return new HttpHeaders(token ? { Authorization: `Bearer ${token}` } : {});
   }
 }

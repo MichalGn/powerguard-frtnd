@@ -1,5 +1,7 @@
 import { Component, OnDestroy, inject } from '@angular/core';
-import { forkJoin, Subscription } from 'rxjs';
+import { forkJoin, Subscription, finalize, timeout } from 'rxjs';
+import { getSessionToken, setSessionToken, clearSessionToken } from './auth/session-token';
+import { isFreshMeasurement } from './meter/measurement-freshness';
 import { FormsModule } from '@angular/forms';
 import { AuthService, ManagedUserInput, UserRole, UserView } from './auth/auth.service';
 import { ToastService } from './shared/toast/toast.service';
@@ -185,13 +187,14 @@ export class App implements OnDestroy {
   loginPassword = '';
   loginBusy = false;
   loginError = '';
-  authenticated = false; // A stored token is not authenticated until /users/me succeeds.
+  authenticated = false;
+  authenticationInitializing = true;
   private sessionValidated = false;
-  authenticatedUsername = localStorage.getItem('powerguard-username') || '';
-  authenticatedUserId = Number(localStorage.getItem('powerguard-user-id') || 0);
-  authenticatedRole: UserRole = this.readStoredUserRole();
-  authenticatedFirstname = localStorage.getItem('powerguard-firstname') || '';
-  authenticatedLastname = localStorage.getItem('powerguard-lastname') || '';
+  authenticatedUsername = '';
+  authenticatedUserId = 0;
+  authenticatedRole: UserRole = 'USER';
+  authenticatedFirstname = '';
+  authenticatedLastname = '';
 
   profileOpen = false;
   profileBusy = false;
@@ -269,9 +272,9 @@ export class App implements OnDestroy {
   usersBusy = false;
   usersError = '';
   users: UserView[] = [];
-  deviceAutoLoginEnabled = false;
-  deviceAutoLoginBusy = false;
-  deviceAutoLoginMessage = '';
+
+
+
   editingUserId: number | null = null;
   managedUsername = '';
   managedFirstname = '';
@@ -355,7 +358,11 @@ export class App implements OnDestroy {
 
   now = new Date();
   // Live values come from the backend WebSocket. REST latest is initial/fallback data.
-  private readonly timerId = window.setInterval(() => { if (this.sessionValidated) this.refreshMeasurements(); }, 30000);
+  private readonly timerId = window.setInterval(() => {
+    if (!this.sessionValidated) return;
+    this.validateCurrentSession();
+    this.refreshMeasurements();
+  }, 30000);
   private readonly historyTimerId = window.setInterval(() => {
     if (this.sessionValidated && this.rangeIncludesToday()) this.meters.forEach(meter => this.loadRange(meter, true));
   }, 60000);
@@ -366,50 +373,53 @@ export class App implements OnDestroy {
     if (this.authenticated && (this.adminView === 'measurementData' || this.adminView === 'jsonData')) this.loadRawMeasurementData(false);
   }, 3000);
 
+  // A browser history restoration can resume a page's JS heap without a normal reload.
+  private readonly onPageShow = (event: PageTransitionEvent): void => {
+    if (event.persisted) window.location.reload();
+  };
+
   constructor() {
+    window.addEventListener('pageshow', this.onPageShow);
     console.info(`PowerGuard Frontend ${this.frontendVersion}`);
     this.liveSubscription = this.liveMeasurements.messages$.subscribe(message => this.applyLiveMessage(message));
     // WebSocket disabled until per-session site authorization is implemented.
     // 30-second authenticated REST refresh remains operational.
-    // Load private tenant data only after /users/me validates the stored credential.
     this.loadBackendVersion();
-    // Installation policy takes precedence over a previous browser session.
-    // A temporary account-switch bypass is kept in sessionStorage, not localStorage.
+    // Never restore authentication from browser storage, even if an old build wrote a token.
+    this.clearAuthentication();
     if (sessionStorage.getItem('powerguard-manual-account-switch') === '1') {
-      this.clearAuthentication();
+      this.authenticationInitializing = false;
     } else {
-      this.authService.getInstallationAutoLogin().subscribe({
-        next: status => {
-          if (status.enabled) {
-            this.clearAuthentication();
-            this.authService.exchangeInstallationAutoLogin().subscribe({
-              next: response => {
-                if (!response.authenticated || !response.token) return;
-                localStorage.setItem('powerguard-token', response.token);
-                this.installationDefaultSession = true;
-                this.applyAuthenticatedUser(response);
-                this.adminView = 'dashboard';
-                this.activateDashboardSession(response.role);
-              },
-              error: () => this.clearAuthentication(),
-            });
-          } else {
-            this.restoreExistingSession();
-          }
-        },
-        error: () => this.restoreExistingSession(),
-      });
+      this.startInstallationLogin();
     }
   }
 
-  private restoreExistingSession(): void {
-    // Ignore deprecated per-browser auto-login credentials.
-    localStorage.removeItem('powerguard-device-token');
-    localStorage.removeItem('powerguard-auto-user');
-    if (!localStorage.getItem('powerguard-token')) return;
-    this.authService.me().subscribe({
-      next: user => { this.applyAuthenticatedUser(user); this.activateDashboardSession(user.role); },
-      error: () => this.clearAuthentication(),
+  private startInstallationLogin(): void {
+    this.authenticationInitializing = true;
+    this.authService.getInstallationAutoLogin().pipe(timeout(10000)).subscribe({
+      next: status => {
+        if (!status.enabled) {
+          this.authenticationInitializing = false;
+          return;
+        }
+        this.authService.exchangeInstallationAutoLogin().pipe(timeout(10000), finalize(() => {
+          this.authenticationInitializing = false;
+        })).subscribe({
+          next: response => {
+            if (!response.authenticated || !response.token) return;
+            setSessionToken(response.token);
+            this.installationDefaultSession = true;
+            this.applyAuthenticatedUser(response);
+            this.adminView = 'dashboard';
+            this.activateDashboardSession(response.role);
+          },
+          error: () => this.clearAuthentication(),
+        });
+      },
+      error: () => {
+        this.clearAuthentication();
+        this.authenticationInitializing = false;
+      },
     });
   }
 
@@ -417,10 +427,11 @@ export class App implements OnDestroy {
   autoLoginDefaultUserId = 0;
   autoLoginConfiguredUserId = 0;
   autoLoginConfigurationBusy = false;
+  autoLoginConfigurationLoaded = false;
   autoLoginConfigurationError = '';
 
   saveInstallationAutoLogin(): void {
-    if ((this.authenticatedRole !== 'ADMIN' && this.authenticatedRole !== 'SERVICE') || this.autoLoginConfigurationBusy) return;
+    if ((this.authenticatedRole !== 'ADMIN' && this.authenticatedRole !== 'SERVICE') || this.autoLoginConfigurationBusy || !this.autoLoginConfigurationLoaded) return;
     this.autoLoginConfigurationBusy = true;
     this.autoLoginConfigurationError = '';
     this.authService.configureInstallationAutoLogin(this.autoLoginDefaultUserId || null).subscribe({
@@ -428,6 +439,8 @@ export class App implements OnDestroy {
         this.autoLoginConfiguredUserId = result.userId;
         this.autoLoginConfigurationBusy = false;
         this.toast.showSuccess(this.language === 'pl' ? 'Zapisano automatyczne logowanie.' : 'Automatic login saved.');
+        // A policy change revokes automatic sessions, including this one if applicable.
+        if (this.installationDefaultSession) this.clearAuthentication();
       },
       error: err => {
         this.autoLoginConfigurationBusy = false;
@@ -589,7 +602,7 @@ export class App implements OnDestroy {
   }
 
   meterHeaderStatus(meter: MeterCard): 'ONLINE' | 'WARNING' | 'ALARM' | 'OFFLINE' {
-    if (meter.status === 'OFFLINE') return 'OFFLINE';
+    if (meter.status === 'OFFLINE' || !isFreshMeasurement(meter.lastReadingAt, this.now.getTime())) return 'OFFLINE';
     if (meter.activeAlarms.length > 0) return 'ALARM';
     if (meter.status === 'WARNING' || this.hasQuarterHourPredictionWarning(meter)) return 'WARNING';
     return 'ONLINE';
@@ -675,7 +688,7 @@ export class App implements OnDestroy {
     if (fromDate !== this.selectedDateFrom || toDate !== this.selectedDateTo) {
       this.selectedDateFrom = fromDate;
       this.selectedDateTo = toDate;
-      this.meters.forEach(meter => this.loadRange(meter, true));
+      this.meters.forEach(meter => this.loadRange(meter, !this.isRangeLoading(meter)));
     }
 
     this.meters.forEach(meter => {
@@ -761,7 +774,7 @@ export class App implements OnDestroy {
 
   submitLogin(): void {
     const username = this.loginUsername.trim();
-    if (!username || !this.loginPassword || this.loginBusy) {
+    if (!username || !this.loginPassword || this.loginBusy || this.authenticationInitializing) {
       return;
     }
 
@@ -770,17 +783,14 @@ export class App implements OnDestroy {
 
     this.authService.login(username, this.loginPassword).subscribe({
       next: response => {
-        if (!response?.authenticated) {
+        if (!response?.authenticated || !response.token) {
           this.loginBusy = false;
           this.loginPassword = '';
           this.loginError = this.t('loginFailed');
           return;
         }
 
-        const token = response?.token;
-        if (token) {
-          localStorage.setItem('powerguard-token', String(token));
-        }
+        setSessionToken(response.token);
         this.installationDefaultSession = false;
         this.applyAuthenticatedUser(response);
         this.adminView = 'dashboard';
@@ -799,33 +809,13 @@ export class App implements OnDestroy {
     });
   }
 
-  private replaceAutomaticLoginAccountAfterManualLogin(): void {
-    const previousToken = localStorage.getItem('powerguard-device-token');
-    if (!previousToken || !this.authenticatedUserId) return;
-    const username = this.authenticatedUsername;
-    const userId = this.authenticatedUserId;
-    // Fail closed: never keep silently restoring the previous user after
-    // another account has explicitly logged in.
-    localStorage.removeItem('powerguard-device-token');
-    localStorage.removeItem('powerguard-auto-user');
-    this.deviceAutoLoginEnabled = false;
-    this.authService.provisionTrustedDevice(userId).subscribe({
-      next: data => {
-        if (this.authenticated && this.authenticatedUserId === userId &&
-            this.authenticatedUsername === username) {
-          localStorage.setItem('powerguard-device-token', data.deviceToken);
-          localStorage.setItem('powerguard-auto-user', username);
-          this.deviceAutoLoginEnabled = true;
-        } else {
-          this.authService.revokeTrustedDevice(data.deviceToken).subscribe({ error: () => undefined });
-        }
-        this.authService.revokeTrustedDevice(previousToken).subscribe({ error: () => undefined });
-      },
-      error: () => {
-        this.authService.revokeTrustedDevice(previousToken).subscribe({ error: () => undefined });
-        this.toast.showError(this.language === 'pl'
-          ? 'Nie udało się przenieść automatycznego logowania na ostatnie konto.'
-          : 'Could not update automatic login to the last signed-in account.');
+  private validateCurrentSession(): void {
+    const token = getSessionToken();
+    if (!token || !this.sessionValidated) return;
+    this.authService.me().pipe(timeout(10000)).subscribe({
+      error: error => {
+        // A temporary network error does not invalidate a manual session.
+        if (error?.status === 401 && getSessionToken() === token) this.clearAuthentication();
       },
     });
   }
@@ -842,21 +832,6 @@ export class App implements OnDestroy {
     if (role === 'ADMIN' || role === 'SERVICE') { this.loadAdminClients(); this.loadAdminSites(); }
   }
 
-  private restoreTrustedDevice(): void {
-    const secret = localStorage.getItem('powerguard-device-token');
-    if (!secret) return;
-    this.authService.exchangeTrustedDevice(secret).subscribe({
-      next: response => {
-        if (!response.authenticated || !response.token) { localStorage.removeItem('powerguard-device-token'); localStorage.removeItem('powerguard-auto-user'); return; }
-        localStorage.setItem('powerguard-token', response.token);
-        this.applyAuthenticatedUser(response);
-        this.adminView = 'dashboard';
-        this.activateDashboardSession(response.role);
-      },
-      error: () => { localStorage.removeItem('powerguard-device-token'); localStorage.removeItem('powerguard-auto-user'); },
-    });
-  }
-
   logout(): void {
     const wasDefault = this.installationDefaultSession;
     this.authService.logout().subscribe({error: () => undefined});
@@ -871,30 +846,15 @@ export class App implements OnDestroy {
       return;
     }
     sessionStorage.removeItem('powerguard-manual-account-switch');
-    this.authService.getInstallationAutoLogin().subscribe({
-      next: status => {
-        if (!status.enabled) { this.openLogin(); return; }
-        this.authService.exchangeInstallationAutoLogin().subscribe({
-          next: response => {
-            if (!response.authenticated || !response.token) { this.openLogin(); return; }
-            localStorage.setItem('powerguard-token', response.token);
-            this.installationDefaultSession = true;
-            this.applyAuthenticatedUser(response);
-            this.activateDashboardSession(response.role);
-          },
-          error: () => this.openLogin(),
-        });
-      },
-      error: () => this.openLogin(),
-    });
+    this.startInstallationLogin();
   }
 
   openProfile(): void {
     this.profileError = '';
     this.profilePassword = '';
     this.profilePasswordConfirm = '';
-    this.deviceAutoLoginMessage = '';
-    this.deviceAutoLoginEnabled = !!localStorage.getItem('powerguard-device-token');
+
+
     this.profileBusy = true;
     this.authService.me().subscribe({
       next: user => {
@@ -964,61 +924,20 @@ export class App implements OnDestroy {
   openUsers(): void {
     if (this.authenticatedRole !== 'ADMIN' && this.authenticatedRole !== 'SERVICE') return;
     this.usersOpen = true;
-    this.deviceAutoLoginMessage = '';
-    this.deviceAutoLoginEnabled = false;
+
+
     this.resetManagedUserEditor();
     if (this.authenticatedRole === 'ADMIN' || this.authenticatedRole === 'SERVICE') {
-      this.authService.getInstallationAutoLoginConfiguration().subscribe({
-        next: config => { this.autoLoginDefaultUserId = config.userId; this.autoLoginConfiguredUserId = config.userId; },
-        error: () => { this.autoLoginConfigurationError = 'Failed to read automatic login configuration.'; },
+      this.autoLoginConfigurationLoaded = false;
+      this.autoLoginConfigurationBusy = true;
+      this.autoLoginConfigurationError = '';
+      this.authService.getInstallationAutoLoginConfiguration().pipe(timeout(10000), finalize(() => { this.autoLoginConfigurationBusy = false; })).subscribe({
+        next: config => { this.autoLoginDefaultUserId = config.userId; this.autoLoginConfiguredUserId = config.userId; this.autoLoginConfigurationLoaded = true; },
+        error: () => { this.autoLoginConfigurationError = this.language === 'pl' ? 'Nie udało się odczytać ustawienia automatycznego logowania.' : 'Failed to read automatic login configuration.'; },
       });
     }
     this.loadUsers();
     this.loadAssignableSites();
-  }
-
-  configureAutomaticLoginForThisBrowser(enabled: boolean): void {
-    if (!this.authenticated || !this.authenticatedUserId || this.deviceAutoLoginBusy) return;
-    this.deviceAutoLoginMessage = '';
-    const existing = localStorage.getItem('powerguard-device-token');
-    this.deviceAutoLoginBusy = true;
-    if (!enabled) {
-      if (!existing) {
-        localStorage.removeItem('powerguard-auto-user');
-        this.deviceAutoLoginEnabled = false;
-        this.deviceAutoLoginBusy = false;
-        return;
-      }
-      this.authService.revokeTrustedDevice(existing).subscribe({
-        next: () => {
-          localStorage.removeItem('powerguard-device-token');
-          localStorage.removeItem('powerguard-auto-user');
-          this.deviceAutoLoginEnabled = false;
-          this.deviceAutoLoginBusy = false;
-          this.deviceAutoLoginMessage = this.language === 'pl' ? 'Automatyczne logowanie wyłączone.' : 'Automatic login disabled.';
-        },
-        error: () => {
-          this.deviceAutoLoginBusy = false;
-          this.deviceAutoLoginMessage = this.language === 'pl' ? 'Nie udało się wyłączyć automatycznego logowania.' : 'Unable to disable automatic login.';
-        },
-      });
-      return;
-    }
-    // Provision a credential exclusively for the currently authenticated user.
-    this.authService.provisionTrustedDevice(this.authenticatedUserId).subscribe({
-      next: data => {
-        localStorage.setItem('powerguard-device-token', data.deviceToken);
-        localStorage.setItem('powerguard-auto-user', this.authenticatedUsername);
-        this.deviceAutoLoginEnabled = true;
-        this.deviceAutoLoginBusy = false;
-        this.deviceAutoLoginMessage = this.language === 'pl' ? 'Automatyczne logowanie włączone na tej przeglądarce.' : 'Automatic login enabled on this browser.';
-        if (existing) this.authService.revokeTrustedDevice(existing).subscribe({ error: () => undefined });
-      },
-      error: () => {
-        this.deviceAutoLoginBusy = false;
-        this.deviceAutoLoginMessage = this.language === 'pl' ? 'Nie udało się włączyć automatycznego logowania.' : 'Unable to enable automatic login.';
-      },
-    });
   }
 
   closeUsers(): void {
@@ -1591,18 +1510,27 @@ export class App implements OnDestroy {
     });
   }
 
+  dashboardMetersLoading = false;
+  private dashboardMeterLoadSequence = 0;
+
   private loadPublicMeters(): void {
     if (!this.sessionValidated) return;
-    this.meterService.listPublic().subscribe({
+    const sequence = ++this.dashboardMeterLoadSequence;
+    this.dashboardMetersLoading = true;
+    this.meterService.listPublic().pipe(timeout(90000), finalize(() => {
+      if (sequence === this.dashboardMeterLoadSequence) this.dashboardMetersLoading = false;
+    })).subscribe({
       next: configured => {
-        if (!this.sessionValidated) return;
+        if (!this.sessionValidated || sequence !== this.dashboardMeterLoadSequence) return;
+        this.rangeLoadSequence.clear();
+        this.foregroundRangeLoads.clear();
         this.meters = configured.map(meter => this.createMeter(meter));
         this.ensureSelectedClientAndSite();
         this.refreshMeasurements();
         this.meters.forEach(meter => this.loadRange(meter));
       },
       error: () => {
-        this.meters = [];
+        if (sequence === this.dashboardMeterLoadSequence) this.meters = [];
       },
     });
   }
@@ -1612,7 +1540,7 @@ export class App implements OnDestroy {
     this.meters.forEach(meter => {
       this.meterService.latestMeasurement(meter.meterId).subscribe({
         next: snapshot => {
-          if (!this.sessionValidated) return;
+          if (!this.sessionValidated || !this.meters.includes(meter)) return;
           if (snapshot) this.applySnapshot(meter, snapshot);
           else this.markMeterOffline(meter);
         },
@@ -1629,16 +1557,26 @@ export class App implements OnDestroy {
     meter.status = 'OFFLINE';
     meter.currentPowerKw = null;
     meter.currentQuarterPowerKw = null;
-    meter.lastUpdated = '';
-    meter.lastReadingAt = '';
+    meter.voltageL1V = meter.voltageL2V = meter.voltageL3V = null;
+    meter.currentL1A = meter.currentL2A = meter.currentL3A = null;
+    meter.frequencyHz = null;
+    // Retain the last successful reading timestamp and historical chart data.
   }
 
   private applySnapshot(meter: MeterCard, snapshot: MeasurementSnapshotView): void {
+    if (meter.lastReadingAt && snapshot.lastUpdated && Date.parse(snapshot.lastUpdated) < Date.parse(meter.lastReadingAt)) return;
+    meter.lastReadingAt = snapshot.lastUpdated || '';
+    meter.lastUpdated = snapshot.lastUpdated ? this.formatTime(new Date(snapshot.lastUpdated)) : '';
+    if (!isFreshMeasurement(meter.lastReadingAt)) {
+      this.markMeterOffline(meter);
+      this.rebuildMeter(meter, new Date());
+      return;
+    }
     meter.currentPowerKw = snapshot.currentPowerKw == null ? null : Number(snapshot.currentPowerKw);
     const snapshotNow = new Date();
     meter.currentQuarterPowerKw = this.isTimestampInCurrentQuarter(snapshot.lastUpdated, snapshotNow)
       ? (snapshot.currentQuarterPowerKw == null ? null : Number(snapshot.currentQuarterPowerKw))
-      : 0;
+      : null;
     meter.quarterIndex = this.currentQuarterIndex(snapshotNow);
     meter.voltageL1V = this.numberOrNull(snapshot.voltageL1V);
     meter.voltageL2V = this.numberOrNull(snapshot.voltageL2V);
@@ -1647,8 +1585,6 @@ export class App implements OnDestroy {
     meter.currentL2A = this.numberOrNull(snapshot.currentL2A);
     meter.currentL3A = this.numberOrNull(snapshot.currentL3A);
     meter.frequencyHz = this.numberOrNull(snapshot.frequencyHz);
-    meter.lastReadingAt = snapshot.lastUpdated || '';
-    meter.lastUpdated = snapshot.lastUpdated ? this.formatTime(new Date(snapshot.lastUpdated)) : '';
     meter.quarterProgress = this.currentQuarterProgress(new Date());
     meter.status = 'ONLINE';
     this.putCurrentQuarterIntoChart(meter);
@@ -1665,7 +1601,7 @@ export class App implements OnDestroy {
     if (!meter) return;
 
     if (message.messageType === 'meter.status') {
-      if (message.status === 'OFFLINE') meter.status = 'OFFLINE';
+      if (message.status === 'OFFLINE' || !isFreshMeasurement(meter.lastReadingAt)) this.markMeterOffline(meter);
       else if (message.status === 'DEGRADED') meter.status = 'WARNING';
       else {
         meter.status = 'ONLINE';
@@ -1674,12 +1610,17 @@ export class App implements OnDestroy {
       return;
     }
 
+    if (!isFreshMeasurement(message.measuredAt)) {
+      // Do not let a delayed or replayed MQTT sample replace a newer live reading.
+      if (!isFreshMeasurement(meter.lastReadingAt)) this.markMeterOffline(meter);
+      return;
+    }
     meter.currentPowerKw = message.currentPowerKw == null ? null : Number(message.currentPowerKw);
     const liveNow = new Date();
     const messageIsCurrentQuarter = this.isTimestampInCurrentQuarter(message.measuredAt, liveNow);
     meter.currentQuarterPowerKw = messageIsCurrentQuarter
       ? (message.currentQuarterPowerKw == null ? null : Number(message.currentQuarterPowerKw))
-      : 0;
+      : null;
     meter.quarterIndex = this.currentQuarterIndex(liveNow);
     meter.voltageL1V = this.numberOrNull(message.voltageL1V);
     meter.voltageL2V = this.numberOrNull(message.voltageL2V);
@@ -1854,11 +1795,6 @@ export class App implements OnDestroy {
     return this.language === 'pl' ? `Wybrano: ${names.length}` : `Selected: ${names.length}`;
   }
 
-  private readStoredUserRole(): UserRole {
-    const role = localStorage.getItem('powerguard-role');
-    return role === 'ADMIN' || role === 'SERVICE' || role === 'ADVANCED_USER' ? role : 'USER';
-  }
-
   private canEditSettings(): boolean {
     return this.authenticatedRole === 'ADMIN' || this.authenticatedRole === 'SERVICE';
   }
@@ -1868,7 +1804,7 @@ export class App implements OnDestroy {
     this.authService.listUsers().subscribe({
       next: users => {
         this.users = users;
-        this.deviceAutoLoginEnabled = !!localStorage.getItem('powerguard-device-token');
+
         this.usersBusy = false;
       },
       error: error => {
@@ -1919,19 +1855,14 @@ export class App implements OnDestroy {
   private applyAuthenticatedUser(user: Partial<UserView>): void {
     if (user.id != null) {
       this.authenticatedUserId = Number(user.id);
-      localStorage.setItem('powerguard-user-id', String(user.id));
     }
     if (user.username) {
       this.authenticatedUsername = user.username;
-      localStorage.setItem('powerguard-username', user.username);
     }
     this.authenticatedFirstname = user.firstname || '';
     this.authenticatedLastname = user.lastname || '';
-    localStorage.setItem('powerguard-firstname', this.authenticatedFirstname);
-    localStorage.setItem('powerguard-lastname', this.authenticatedLastname);
     if (user.role === 'ADMIN' || user.role === 'SERVICE' || user.role === 'ADVANCED_USER' || user.role === 'USER') {
       this.authenticatedRole = user.role;
-      localStorage.setItem('powerguard-role', user.role);
       if (user.role !== 'ADMIN' && (this.adminView === 'edgeConfiguration' || this.adminView === 'jsonData' || this.adminView === 'historyCleanup' || (this.adminView === 'measurementData' && user.role !== 'SERVICE') || this.adminView === 'sites')) {
         this.adminView = 'dashboard';
       }
@@ -1945,13 +1876,26 @@ export class App implements OnDestroy {
   }
 
   private clearAuthentication(): void {
+    clearSessionToken();
     ['powerguard-token', 'powerguard-user-id', 'powerguard-username',
-      'powerguard-firstname', 'powerguard-lastname', 'powerguard-role']
+      'powerguard-firstname', 'powerguard-lastname', 'powerguard-role',
+      'powerguard-device-token', 'powerguard-auto-user']
       .forEach(key => localStorage.removeItem(key));
+    this.installationDefaultSession = false;
     this.sessionValidated = false;
     this.authenticated = false;
     this.meters = [];
+    this.clients = [];
+    this.sites = [];
+    this.edgeHealth = [];
+    this.rawMeasurementData = [];
+    this.edgeConfiguration = null;
+    this.users = [];
+    this.applicationSettings = this.emptyApplicationSettings();
     this.rangeLoadSequence.clear();
+    this.foregroundRangeLoads.clear();
+    this.dashboardMeterLoadSequence++;
+    this.dashboardMetersLoading = false;
     this.stopAlarmSound();
     this.adminView = 'dashboard';
     this.authenticatedUserId = 0;
@@ -1986,6 +1930,10 @@ export class App implements OnDestroy {
     let quarterChanged = false;
 
     this.meters.forEach(meter => {
+      if (!isFreshMeasurement(meter.lastReadingAt, now.getTime()) && meter.status !== 'OFFLINE') {
+        this.markMeterOffline(meter);
+        this.rebuildMeter(meter, now);
+      }
       if (meter.quarterIndex === currentQuarter) {
         meter.quarterProgress = this.currentQuarterProgress(now);
         return;
@@ -2015,9 +1963,9 @@ export class App implements OnDestroy {
   }
 
   private isTimestampInCurrentQuarter(value: string | null | undefined, now = new Date()): boolean {
-    if (!value) return true;
+    if (!value) return false;
     const at = new Date(value);
-    if (Number.isNaN(at.getTime())) return true;
+    if (Number.isNaN(at.getTime())) return false;
     return this.currentQuarterIndex(at) === this.currentQuarterIndex(now);
   }
 
@@ -2360,6 +2308,7 @@ export class App implements OnDestroy {
   }
 
   ngOnDestroy(): void {
+    window.removeEventListener('pageshow', this.onPageShow);
     window.clearInterval(this.timerId);
     window.clearInterval(this.historyTimerId);
     window.clearInterval(this.clockTimerId);
@@ -2441,8 +2390,20 @@ export class App implements OnDestroy {
   }
 
   private readonly rangeLoadSequence = new Map<number, number>();
+  private readonly foregroundRangeLoads = new Map<number, {sequence: number; remaining: number}>();
+  private nextRangeLoadSequence = 0;
 
-  private loadRangeMeasurementFallback(meter: MeterCard, sequence: number, preserveExistingOnEmpty: boolean): void {
+  isRangeLoading(meter: MeterCard): boolean {
+    return this.foregroundRangeLoads.has(meter.meterId);
+  }
+
+  private finishRangePart(meterId: number, sequence: number): void {
+    const pending = this.foregroundRangeLoads.get(meterId);
+    if (!pending || pending.sequence !== sequence) return;
+    if (--pending.remaining === 0) this.foregroundRangeLoads.delete(meterId);
+  }
+
+  private loadRangeMeasurementFallback(meter: MeterCard, sequence: number, preserveExistingOnEmpty: boolean, done: () => void): void {
     const days = this.selectedRangeDayCount();
     const isCurrentRequest = () => this.sessionValidated && this.rangeLoadSequence.get(meter.meterId) === sequence;
     const keepExisting = () => preserveExistingOnEmpty && meter.dayMeasurements.length > 0;
@@ -2455,7 +2416,7 @@ export class App implements OnDestroy {
         d.setDate(d.getDate() + index);
         return this.meterService.dayMeasurements(meter.meterId, this.toDateInputValue(d));
       });
-      forkJoin(requests).subscribe({
+      forkJoin(requests).pipe(timeout(90000), finalize(done)).subscribe({
         next: groups => {
           if (!isCurrentRequest()) return;
           const readings = groups.flat().sort((a,b) => new Date(a.measuredAt).getTime() - new Date(b.measuredAt).getTime());
@@ -2485,7 +2446,7 @@ export class App implements OnDestroy {
 
     // For long ranges, avoid downloading millions of raw rows. Fall back to the final
     // day so the chart does not disappear completely while preserving a light request.
-    this.meterService.dayMeasurements(meter.meterId, this.selectedDateTo).subscribe({
+    this.meterService.dayMeasurements(meter.meterId, this.selectedDateTo).pipe(timeout(90000), finalize(done)).subscribe({
       next: readings => {
         if (!isCurrentRequest()) return;
         if (!readings.length && keepExisting()) {
@@ -2512,11 +2473,18 @@ export class App implements OnDestroy {
 
   private loadRange(meter: MeterCard, preserveExistingOnEmpty = false): void {
     if (!this.sessionValidated) return;
-    const sequence = (this.rangeLoadSequence.get(meter.meterId) ?? 0) + 1;
+    // A silent refresh must not supersede an explicit user-requested load.
+    if (preserveExistingOnEmpty && this.isRangeLoading(meter)) return;
+    const sequence = ++this.nextRangeLoadSequence;
     this.rangeLoadSequence.set(meter.meterId, sequence);
+    if (!preserveExistingOnEmpty) this.foregroundRangeLoads.set(meter.meterId, {sequence, remaining: 3});
     const isCurrentRequest = () => this.sessionValidated && this.rangeLoadSequence.get(meter.meterId) === sequence;
+    const done = () => this.finishRangePart(meter.meterId, sequence);
+    let fallbackStarted = false;
 
-    this.meterService.rangeMeasurements(meter.meterId, this.selectedDateFrom, this.selectedDateTo).subscribe({
+    this.meterService.rangeMeasurements(meter.meterId, this.selectedDateFrom, this.selectedDateTo).pipe(
+      timeout(90000), finalize(() => { if (!fallbackStarted) done(); })
+    ).subscribe({
       next: readings => {
         if (!isCurrentRequest()) return;
         if (readings.length) {
@@ -2524,33 +2492,38 @@ export class App implements OnDestroy {
           this.rebuildMeter(meter, new Date());
         } else {
           console.warn(`[PowerGuard] Empty range response for meter ${meter.meterId}, ${this.selectedDateFrom}..${this.selectedDateTo}; trying day fallback.`);
-          this.loadRangeMeasurementFallback(meter, sequence, preserveExistingOnEmpty);
+          fallbackStarted = true;
+          this.loadRangeMeasurementFallback(meter, sequence, preserveExistingOnEmpty, done);
         }
       },
       error: error => {
         if (!isCurrentRequest()) return;
         console.warn(`[PowerGuard] Range request failed for meter ${meter.meterId}; trying day fallback.`, error);
-        this.loadRangeMeasurementFallback(meter, sequence, preserveExistingOnEmpty);
+        fallbackStarted = true;
+        this.loadRangeMeasurementFallback(meter, sequence, preserveExistingOnEmpty, done);
       },
     });
-    this.meterService.rangeAlarms(meter.meterId, this.selectedDateFrom, this.selectedDateTo).subscribe({
+    this.meterService.rangeAlarms(meter.meterId, this.selectedDateFrom, this.selectedDateTo).pipe(timeout(90000), finalize(done)).subscribe({
       next: alarms => {
+        if (!isCurrentRequest()) return;
         meter.alarmHistory = alarms;
         if (this.rangeIncludesToday()) {
           meter.activeAlarms = alarms.filter(a => a.active);
-          if (meter.activeAlarms.length) meter.status = 'WARNING';
+          if (meter.activeAlarms.length && meter.status !== 'OFFLINE' && isFreshMeasurement(meter.lastReadingAt)) meter.status = 'WARNING';
           this.updateAlarmSound();
         }
       },
-      error: () => meter.alarmHistory = [],
+      error: () => { if (isCurrentRequest()) meter.alarmHistory = []; },
     });
-    this.meterService.communicationHistory(meter.clientId, meter.siteId, meter.edgeId, meter.uniqueKey, this.selectedDateFrom, this.selectedDateTo).subscribe({
+    this.meterService.communicationHistory(meter.clientId, meter.siteId, meter.edgeId, meter.uniqueKey, this.selectedDateFrom, this.selectedDateTo).pipe(timeout(90000), finalize(done)).subscribe({
       next: samples => {
+        if (!isCurrentRequest()) return;
         meter.communicationSamples = samples;
         this.rebuildAllCommunicationDiagnostics();
         this.rebuildNetworkCharts(meter);
       },
       error: () => {
+        if (!isCurrentRequest()) return;
         meter.communicationSamples = [];
         this.rebuildAllCommunicationDiagnostics();
       },
@@ -2562,13 +2535,20 @@ export class App implements OnDestroy {
     const previousActiveIds = new Set(meter.activeAlarms.map(a => a.id));
     this.meterService.activeAlarms(meter.meterId).subscribe({
       next: alarms => {
-        if (!this.sessionValidated) return;
+        if (!this.sessionValidated || !this.meters.includes(meter)) return;
         meter.activeAlarms = alarms;
-        if (meter.currentPowerKw != null) meter.status = alarms.length ? 'WARNING' : 'ONLINE';
+        if (meter.status !== 'OFFLINE' && isFreshMeasurement(meter.lastReadingAt) && meter.currentPowerKw != null) meter.status = alarms.length ? 'WARNING' : 'ONLINE';
         this.syncActiveAlarmsIntoHistory(meter, alarms);
         const resolved = [...previousActiveIds].some(id => !alarms.some(a => a.id === id));
         if (resolved && this.rangeIncludesToday()) {
-          this.meterService.rangeAlarms(meter.meterId, this.selectedDateFrom, this.selectedDateTo).subscribe({ next: history => meter.alarmHistory = history });
+          const from = this.selectedDateFrom, to = this.selectedDateTo;
+          const sequence = this.rangeLoadSequence.get(meter.meterId);
+          this.meterService.rangeAlarms(meter.meterId, from, to).subscribe({
+            next: history => {
+              if (this.sessionValidated && this.meters.includes(meter) && from === this.selectedDateFrom && to === this.selectedDateTo && sequence === this.rangeLoadSequence.get(meter.meterId)) meter.alarmHistory = history;
+            },
+            error: () => undefined,
+          });
         }
         this.updateAlarmSound();
       },

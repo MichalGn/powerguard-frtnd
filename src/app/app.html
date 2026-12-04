@@ -1,4 +1,11 @@
-@if (!authenticated) {
+@if (authenticationInitializing && !authenticated) {
+  <div class="pg-login-page">
+    <div class="pg-initial-loader" role="status" aria-live="polite">
+      <span class="pg-data-spinner" aria-hidden="true"></span>
+      {{ language === 'pl' ? 'Wczytywanie...' : 'Loading...' }}
+    </div>
+  </div>
+} @else if (!authenticated) {
   <div class="pg-login-page">
     <form class="pg-login-card" (ngSubmit)="submitLogin()">
       <img src="powerguard-mark.png" alt="" width="66" height="66" />
@@ -382,6 +389,12 @@
 
   @if (adminView === 'dashboard') {
   <main class="dashboard" [class.dashboard--single-row]="visibleMeters.length <= 2">
+    @if (dashboardMetersLoading && !visibleMeters.length) {
+      <div class="pg-initial-loader" role="status" aria-live="polite">
+        <span class="pg-data-spinner" aria-hidden="true"></span>
+        {{ language === 'pl' ? 'Wczytywanie danych...' : 'Loading data...' }}
+      </div>
+    }
 
     <section
       class="meter-grid"
@@ -571,7 +584,15 @@
           </div>
 
           @if (meter.chartView === 'power') {
-          <div class="chart-wrap">
+          <div class="chart-wrap" [attr.aria-busy]="isRangeLoading(meter)">
+            @if (isRangeLoading(meter)) {
+              <div class="pg-chart-loader" role="status" aria-live="polite">
+                <span class="pg-chart-loader__label">
+                  <span class="pg-data-spinner" aria-hidden="true"></span>
+                  {{ language === 'pl' ? 'Wczytywanie danych...' : 'Loading data...' }}
+                </span>
+              </div>
+            }
             <div class="chart-local-legend" [attr.aria-label]="t('power') + ' / ' + t('average15Min')">
               <button type="button" [class.chart-local-legend__off]="!meter.showInstantPower"
                 (click)="meter.showInstantPower = !meter.showInstantPower">
@@ -678,7 +699,15 @@
           </div>
 
           } @else if (meter.chartView === 'network') {
-            <div class="network-charts">
+            <div class="network-charts" [attr.aria-busy]="isRangeLoading(meter)">
+            @if (isRangeLoading(meter)) {
+              <div class="pg-chart-loader" role="status" aria-live="polite">
+                <span class="pg-chart-loader__label">
+                  <span class="pg-data-spinner" aria-hidden="true"></span>
+                  {{ language === 'pl' ? 'Wczytywanie danych...' : 'Loading data...' }}
+                </span>
+              </div>
+            }
               <section class="network-chart-card">
                 <header><div><strong>{{ t('powerChart') }}</strong><span>{{ meter.powerRange }} kW</span></div><div class="network-live-values"><b class="network-single-value network-single-value--power">{{ formatNetworkValue(meter.currentPowerKw, 2) }} kW</b></div></header>
                 <svg viewBox="0 0 720 94" [attr.preserveAspectRatio]="isMeterExpanded(meter) ? 'none' : 'xMidYMid meet'" class="network-mini-chart" (mousemove)="onNetworkHover($event, meter, 'power')" (mouseleave)="meter.networkHover = undefined">@for (tick of networkYAxisTicks(meter.powerRange, 'kW'); track $index) {<line x1="43" x2="710" [attr.y1]="tick.y" [attr.y2]="tick.y" class="network-grid-line"></line><text x="40" [attr.y]="tick.y + 2.5" text-anchor="end" class="network-y-axis-label">{{tick.label}}</text>}<line x1="43" x2="710" y1="72" y2="72" class="network-grid-line"></line>@for (segment of meter.powerSegments; track $index) {<polyline [attr.points]="segment" class="network-line network-line--power"></polyline>}@for (tick of networkXAxisTicks(meter); track $index) {<line class="x-tick" [attr.x1]="tick.x" [attr.x2]="tick.x" y1="72" y2="77"></line><text class="network-axis-label" [attr.x]="tick.x + ($first ? 14 : ($last ? -14 : 0))" y="89" text-anchor="middle">{{ tick.label }}</text>}@if (meter.networkHover?.chart === 'power') {<g class="network-hover-tooltip" [attr.transform]="'translate(' + meter.networkHover!.x + ',6)'"><rect x="-86" y="0" width="172" height="13" rx="3"></rect><text text-anchor="middle" x="0" y="9">{{ meter.networkHover!.text }}</text></g>}</svg>
@@ -697,7 +726,15 @@
               </section>
             </div>
           } @else {
-            <section class="meter-alarm-history meter-alarm-history--tab">
+            <section class="meter-alarm-history meter-alarm-history--tab" [attr.aria-busy]="isRangeLoading(meter)">
+            @if (isRangeLoading(meter)) {
+              <div class="pg-chart-loader" role="status" aria-live="polite">
+                <span class="pg-chart-loader__label">
+                  <span class="pg-data-spinner" aria-hidden="true"></span>
+                  {{ language === 'pl' ? 'Wczytywanie danych...' : 'Loading data...' }}
+                </span>
+              </div>
+            }
               <div class="meter-alarm-history__title">{{ t('alarmHistory') }}</div>
               @if (meter.alarmHistory.length === 0) {
                 <div class="meter-alarm-history__empty">{{ t('noAlarms') }}</div>
@@ -1893,6 +1930,7 @@
           <div class="device-auto-login-config">
             <label class="login-field" style="flex: 1">
               <span>{{ language === 'pl' ? 'Automatyczne logowanie na wszystkich urządzeniach' : 'Automatic login on all devices' }}</span>
+              @if (autoLoginConfigurationLoaded) {
               <select [(ngModel)]="autoLoginDefaultUserId" [disabled]="autoLoginConfigurationBusy">
                 <option [ngValue]="0">{{ language === 'pl' ? 'Wyłączone' : 'Disabled' }}</option>
                 @for (candidate of users; track candidate.id) {
@@ -1901,9 +1939,12 @@
                   }
                 }
               </select>
+              } @else {
+                <span>{{ autoLoginConfigurationBusy ? (language === 'pl' ? 'Wczytywanie...' : 'Loading...') : '—' }}</span>
+              }
             </label>
             <button type="button" class="button button--primary" (click)="saveInstallationAutoLogin()"
-                    [disabled]="autoLoginConfigurationBusy || autoLoginDefaultUserId === autoLoginConfiguredUserId">
+                    [disabled]="!autoLoginConfigurationLoaded || autoLoginConfigurationBusy || autoLoginDefaultUserId === autoLoginConfiguredUserId">
               {{ t('save') }}
             </button>
             @if (autoLoginConfigurationError) { <span role="alert">{{ autoLoginConfigurationError }}</span> }

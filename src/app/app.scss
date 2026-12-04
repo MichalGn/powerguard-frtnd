@@ -9681,3 +9681,27 @@ body:has(.measurement-data-panel) {
 .network-chart-card .network-live-values .network-phase-label--l1 { color: #00a97a; }
 .network-chart-card .network-live-values .network-phase-label--l2 { color: #1681c4; }
 .network-chart-card .network-live-values .network-phase-label--l3 { color: #a968d8; }
+
+/* Explicit dashboard loads: cover the chart, not the live measurements or date controls. */
+.chart-wrap, .network-charts, .meter-alarm-history--tab { position: relative; }
+.pg-chart-loader {
+  position: absolute; inset: 0; z-index: 20; display: flex;
+  align-items: center; justify-content: center; border-radius: inherit;
+  background: rgba(248, 251, 253, .78); cursor: progress;
+}
+.pg-chart-loader__label, .pg-initial-loader {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 10px; color: #35536e; font-size: 13px; font-weight: 600;
+}
+.pg-initial-loader { min-height: 120px; padding: 18px; }
+.pg-chart-loader__label {
+  background: white; padding: 16px 22px; border-radius: 12px;
+  box-shadow: 0 2px 14px rgba(30, 66, 94, .08); border: 1px solid #dfe9ed;
+}
+.pg-data-spinner {
+  width: 32px; height: 32px; box-sizing: border-box; border-radius: 50%;
+  border: 3px solid #dce8ed; border-top-color: #31b67e; border-right-color: #174979;
+  animation: pg-data-spin .8s linear infinite;
+}
+@keyframes pg-data-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .pg-data-spinner { animation-duration: 2s; } }

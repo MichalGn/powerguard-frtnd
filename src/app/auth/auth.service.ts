@@ -1,3 +1,4 @@
+import { getSessionToken } from './session-token';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
@@ -55,17 +56,6 @@ export class AuthService {
       username,
       passwordMd5: md5(plainPassword),
     });
-  }
-
-  provisionTrustedDevice(userId: number): Observable<{deviceToken: string}> {
-    return this.http.post<{deviceToken: string}>(`${this.authUrl}/trusted-device/provision`, {userId}, {headers:this.authHeaders()});
-  }
-
-  exchangeTrustedDevice(deviceToken: string): Observable<LoginResponse> {
-    return this.http.post<LoginResponse>(`${this.authUrl}/trusted-device/exchange`, {deviceToken});
-  }
-  revokeTrustedDevice(deviceToken: string): Observable<void> {
-    return this.http.post<void>(`${this.authUrl}/trusted-device/revoke`, {deviceToken}, {headers:this.authHeaders()});
   }
 
   getInstallationAutoLogin(): Observable<{enabled:boolean}> {
@@ -135,7 +125,7 @@ export class AuthService {
   }
 
   private authHeaders(): HttpHeaders {
-    const token = localStorage.getItem('powerguard-token') || '';
+    const token = getSessionToken();
     return new HttpHeaders(token ? { Authorization: `Bearer ${token}` } : {});
   }
 }

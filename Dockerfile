@@ -11,16 +11,16 @@
 #sudo docker build -t powerguard-frtnd_image .
 #sudo docker build -t powerguard-frtnd_image:1.0.0 .
 
-#sudo docker save -o powerguard-frtnd-261031b.tar powerguard-frtnd_image
+#sudo docker save -o powerguard-frtnd-261102.tar powerguard-frtnd_image
 
 #********************************************************************************
 # *** RASPBERRY ***
 #docker buildx build --platform linux/arm64 -f Dockerfile.arm64 -t powerguard-frtnd_image_arm64 --load .
 
 #Spr. na raspberry
-#docker image inspect powerguard-frtnd_image_arm64 --format "{{.Architecture}}"
+#docker image inspect powerguarsd-frtnd_image_arm64 --format "{{.Architecture}}"
 
-#sudo docker save -o powerguard-frtnd-261031_arm64.tar powerguard-frtnd_image_arm64
+#sudo docker save -o powerguard-frtnd-261102_arm64.tar powerguard-frtnd_image_arm64
 #=================================================================================
 
 #NA SERWERZE
